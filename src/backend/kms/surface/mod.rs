@@ -74,7 +74,7 @@ use smithay::{
         },
         wayland_server::protocol::wl_surface::WlSurface,
     },
-    utils::{Clock, Monotonic, Physical, Point, Rectangle, Transform},
+    utils::{Clock, Monotonic, Physical, Point, Rectangle, Time, Transform},
     wayland::{
         dmabuf::{DmabufFeedbackBuilder, get_dmabuf},
         image_copy_capture::{
@@ -243,7 +243,10 @@ pub enum ThreadCommand {
 
 #[derive(Debug)]
 pub enum SurfaceCommand {
-    SendFrames(usize),
+    SendFrames {
+        sequence: usize,
+        present_time: Time<Monotonic>,
+    },
     RenderStates(RenderElementStates),
 }
 
@@ -297,7 +300,10 @@ impl Surface {
         let output_clone = output.clone();
         let thread_token = evlh
             .insert_source(rx2, move |command, _, state| match command {
-                Event::Msg(SurfaceCommand::SendFrames(sequence)) => {
+                Event::Msg(SurfaceCommand::SendFrames {
+                    sequence,
+                    present_time: _,
+                }) => {
                     if output_clone.mirroring().is_some() {
                         return;
                     }
@@ -1520,9 +1526,13 @@ impl SurfaceThreadState {
 
     fn send_frame_callbacks(&mut self) {
         if self.mirroring.is_none() {
-            let _ = self
-                .thread_sender
-                .send(SurfaceCommand::SendFrames(self.frame_callback_seq));
+            let now: Duration = self.clock.now().into();
+            let present_time: Time<Monotonic> =
+                (now + self.timings.next_presentation_time(&self.clock)).into();
+            let _ = self.thread_sender.send(SurfaceCommand::SendFrames {
+                sequence: self.frame_callback_seq,
+                present_time,
+            });
         }
     }
 
