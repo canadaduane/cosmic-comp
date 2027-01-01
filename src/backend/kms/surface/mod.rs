@@ -302,11 +302,12 @@ impl Surface {
             .insert_source(rx2, move |command, _, state| match command {
                 Event::Msg(SurfaceCommand::SendFrames {
                     sequence,
-                    present_time: _,
+                    present_time,
                 }) => {
                     if output_clone.mirroring().is_some() {
                         return;
                     }
+                    state.tick_touchpad_physics_for_output(&output_clone, sequence, present_time);
                     state.common.send_frames(&output_clone, Some(sequence));
                 }
                 Event::Msg(SurfaceCommand::RenderStates(states)) => {

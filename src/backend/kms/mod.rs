@@ -65,6 +65,7 @@ mod device;
 mod drm_helpers;
 pub mod render;
 mod surface;
+mod touchpad_physics;
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
@@ -82,6 +83,7 @@ pub struct KmsState {
 
     pub session: LibSeatSession,
     libinput: Libinput,
+    touchpad_physics: touchpad_physics::TppManager,
 
     pub syncobj_state: Option<DrmSyncobjState>,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -140,6 +142,7 @@ pub fn init_backend(
 
         session,
         libinput: libinput_context,
+        touchpad_physics: touchpad_physics::TppManager::default(),
 
         syncobj_state: None,
         dmabuf_global: None,
@@ -266,6 +269,9 @@ fn init_libinput(
 
     evlh.insert_source(libinput_backend, move |mut event, _, state| {
         if let InputEvent::DeviceAdded { device } = &mut event {
+            if state.attach_tpp_device(device) {
+                return;
+            }
             state.common.config.read_device(device);
             state
                 .backend
@@ -273,6 +279,9 @@ fn init_libinput(
                 .input_devices
                 .insert(device.name().into(), device.clone());
         } else if let InputEvent::DeviceRemoved { device } = &event {
+            if state.detach_tpp_device(device) {
+                return;
+            }
             state.backend.kms().input_devices.remove(&*device.name());
         }
 
@@ -442,6 +451,7 @@ impl State {
                 lease_state.resume::<State>();
             }
         }
+        self.resume_touchpad_physics();
 
         // update state and schedule new render,
         // after processing the rest of the pending event loop events
@@ -515,6 +525,7 @@ impl State {
     }
 
     fn pause_session(&mut self) {
+        self.pause_touchpad_physics();
         let backend = self.backend.kms();
         backend.libinput.suspend();
         for device in backend.drm_devices.values_mut() {

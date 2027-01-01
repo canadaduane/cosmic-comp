@@ -362,6 +362,11 @@ impl State {
                     // Super-down would take the cursor away exactly as the user
                     // reaches for it. Super+1 still counts as typing.
                     let bare_modifier = previous_modifiers != keyboard.modifier_state();
+                    if bare_modifier {
+                        self.update_touchpad_physics_flags(keyboard.modifier_state());
+                    } else if state == KeyState::Pressed {
+                        self.notify_touchpad_physics_typing();
+                    }
                     if self.common.config.cosmic_conf.cursor_hide.while_typing
                         && state == KeyState::Pressed
                         && !bare_modifier

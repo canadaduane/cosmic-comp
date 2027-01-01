@@ -42,7 +42,7 @@ use std::{
 };
 use tracing::{error, warn};
 
-mod input_config;
+pub(crate) mod input_config;
 pub mod key_bindings;
 mod types;
 
@@ -657,7 +657,7 @@ impl Config {
         )
     }
 
-    fn get_device_config(&self, device: &InputDevice) -> (Option<InputConfig>, &InputConfig) {
+    pub(crate) fn get_device_config(&self, device: &InputDevice) -> (Option<InputConfig>, &InputConfig) {
         let is_touchpad = device.config_tap_finger_count() > 0;
 
         let default_config = if is_touchpad {
@@ -783,6 +783,7 @@ fn update_input(state: &mut State) {
             state.common.config.read_device(device);
         }
     }
+    state.update_touchpad_physics_config();
 }
 
 pub fn change_modifier_state(

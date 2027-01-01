@@ -38,6 +38,7 @@ impl SeatHandler for State {
         _seat: &smithay::input::Seat<Self>,
         _focused: Option<&Self::KeyboardFocus>,
     ) {
+        self.notify_touchpad_physics_focus_changed();
     }
 
     fn led_state_changed(&mut self, seat: &smithay::input::Seat<Self>, led_state: LedState) {

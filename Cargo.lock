@@ -721,6 +721,7 @@ dependencies = [
  "smithay-egui",
  "thiserror 2.0.21",
  "tiny-skia",
+ "touchpadphysics-linux",
  "tracing",
  "tracing-journald",
  "tracing-subscriber",
@@ -5328,6 +5329,43 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "touchpadphysics"
+version = "0.1.0"
+source = "git+https://github.com/canadaduane/libtouchpadphysics?rev=89344df486add480abfe7cf28311fbed1d33b5b2#89344df486add480abfe7cf28311fbed1d33b5b2"
+dependencies = [
+ "touchpadphysics-sys",
+]
+
+[[package]]
+name = "touchpadphysics-hardware"
+version = "0.1.0"
+source = "git+https://github.com/canadaduane/libtouchpadphysics?rev=89344df486add480abfe7cf28311fbed1d33b5b2#89344df486add480abfe7cf28311fbed1d33b5b2"
+dependencies = [
+ "cc",
+ "touchpadphysics",
+ "touchpadphysics-sys",
+]
+
+[[package]]
+name = "touchpadphysics-linux"
+version = "0.1.0"
+source = "git+https://github.com/canadaduane/libtouchpadphysics?rev=89344df486add480abfe7cf28311fbed1d33b5b2#89344df486add480abfe7cf28311fbed1d33b5b2"
+dependencies = [
+ "cc",
+ "touchpadphysics",
+ "touchpadphysics-hardware",
+ "touchpadphysics-sys",
+]
+
+[[package]]
+name = "touchpadphysics-sys"
+version = "0.1.0"
+source = "git+https://github.com/canadaduane/libtouchpadphysics?rev=89344df486add480abfe7cf28311fbed1d33b5b2#89344df486add480abfe7cf28311fbed1d33b5b2"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "tracing"
