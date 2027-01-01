@@ -53,11 +53,17 @@ use smithay::{
 use touchpadphysics_linux::{
     AccelProfile as TppAccelProfile, AssistProbeStatus, ClickMethod as TppClickMethod,
     Config as TppConfig, DragLock as TppDragLock, Event as TppEvent, EventBatch,
-    GESTURE_PX_PER_MM, LinuxDevice, LinuxDeviceOptions, LinuxDispatchStatus,
+    GESTURE_PX_PER_MM, LinuxDevice, LinuxDeviceOptions, LinuxDispatchStatus, LogFilter,
     PhysicsFlags as TppPhysicsFlags, ScrollMethod as TppScrollMethod,
     TapButtonMap as TppTapButtonMap, sysname_is_external_bus,
 };
+use touchpadphysics_trace::{TraceDeviceMeta, TraceHeatmapGeom, TraceRecorder};
 use tracing::{info, warn};
+
+use super::touchpad_trace::{
+    TraceFileDumper, TraceTriggerSocket, emit_log_batch, log_filter_from_env,
+    trace_recorder_from_env,
+};
 
 use crate::{
     config::{Config, input_config},
@@ -536,6 +542,7 @@ struct TppDeviceState {
     devnode: PathBuf,
     device: TppDevice,
     last_config: TppConfig,
+    last_heatmap_geom: Option<TraceHeatmapGeom>,
     last_refresh_period_ns: u64,
     runtime: LinuxDevice<SessionFd>,
     reactor_token: Option<RegistrationToken>,
@@ -572,9 +579,53 @@ impl<T: PartialEq> TrackedPointerFocus<T> {
     }
 }
 
+enum TraceState {
+    Disabled,
+    PendingBind {
+        recorder: TraceRecorder,
+        dumper: TraceFileDumper,
+    },
+    Active {
+        recorder: TraceRecorder,
+        dumper: TraceFileDumper,
+        _socket_token: RegistrationToken,
+    },
+}
+
+impl TraceState {
+    fn from_env() -> Self {
+        match trace_recorder_from_env() {
+            Some((recorder, dumper)) => Self::PendingBind { recorder, dumper },
+            None => Self::Disabled,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    fn recorder_mut(&mut self) -> Option<&mut TraceRecorder> {
+        match self {
+            Self::Active { recorder, .. } => Some(recorder),
+            Self::Disabled | Self::PendingBind { .. } => None,
+        }
+    }
+
+    fn active_mut(&mut self) -> Option<(&TraceRecorder, &mut TraceFileDumper)> {
+        match self {
+            Self::Active {
+                recorder, dumper, ..
+            } => Some((recorder, dumper)),
+            Self::Disabled | Self::PendingBind { .. } => None,
+        }
+    }
+}
+
 pub(super) struct TppManager {
     devices: HashMap<String, TppDeviceState>,
     external_mice: HashMap<String, input::DeviceGroup>,
+    log_filter: LogFilter,
+    trace: TraceState,
     last_send_frames_seq: Option<(String, usize)>,
     tracked_pointer_focus: TrackedPointerFocus,
     last_physics_flags: TppPhysicsFlags,
@@ -585,11 +636,42 @@ impl Default for TppManager {
         Self {
             devices: HashMap::new(),
             external_mice: HashMap::new(),
+            log_filter: log_filter_from_env(),
+            trace: TraceState::from_env(),
             last_send_frames_seq: None,
             tracked_pointer_focus: TrackedPointerFocus::Idle,
             last_physics_flags: TppPhysicsFlags::NONE,
         }
     }
+}
+
+fn flush_device_logs(
+    sysname: &str,
+    dev: &mut TppDeviceState,
+    filter: &LogFilter,
+    mut trace: Option<&mut TraceRecorder>,
+    fallback_t_ns: u64,
+) {
+    if !filter.is_enabled() && trace.is_none() {
+        return;
+    }
+    dev.runtime.drain_logs_all(|batch| {
+        emit_log_batch(sysname, filter, batch, trace.as_deref_mut(), fallback_t_ns);
+    });
+}
+
+fn build_devices_meta(devices: &HashMap<String, TppDeviceState>) -> Vec<TraceDeviceMeta> {
+    devices
+        .iter()
+        .map(|(sysname, dev)| TraceDeviceMeta {
+            sysname: sysname.clone(),
+            name: dev.device.name.clone(),
+            dev_info: dev.runtime.device_info(),
+            config: dev.last_config,
+            assist_driver: dev.runtime.assist_driver_name().map(str::to_string),
+            heatmap_geom: dev.last_heatmap_geom,
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for TppManager {
@@ -837,6 +919,71 @@ impl State {
         }
     }
 
+    fn activate_tpp_trace_socket(&mut self) {
+        if !matches!(self.backend, BackendData::Kms(_)) {
+            return;
+        }
+        let (recorder, dumper) = {
+            let trace = &mut self.backend.kms().touchpad_physics.trace;
+            match std::mem::replace(trace, TraceState::Disabled) {
+                TraceState::PendingBind { recorder, dumper } => (recorder, dumper),
+                other => {
+                    *trace = other;
+                    return;
+                }
+            }
+        };
+        let Some(socket) = TraceTriggerSocket::bind_default() else {
+            // Stay Disabled so we never buffer undumpable heatmaps or retry on hotplug.
+            return;
+        };
+        let source = Generic::new(socket, Interest::READ, Mode::Level);
+        let loop_handle = self.common.event_loop_handle.clone();
+        match loop_handle.insert_source(source, move |_, sock, state| {
+            let now_ns = monotonic_now_ns();
+            sock.handle_readable(|note| {
+                if !matches!(state.backend, BackendData::Kms(_)) {
+                    return Err(super::touchpad_trace::DumpError::Io(
+                        std::io::Error::other("kms backend unavailable"),
+                    ));
+                }
+                let mgr = &mut state.backend.kms().touchpad_physics;
+                let meta = build_devices_meta(&mgr.devices);
+                let Some((recorder, dumper)) = mgr.trace.active_mut() else {
+                    return Err(super::touchpad_trace::DumpError::Io(
+                        std::io::Error::other("trace recorder disabled"),
+                    ));
+                };
+                match dumper.try_dump_rate_limited(recorder, &meta, note, now_ns) {
+                    Ok(path) => {
+                        info!(
+                            path = %path.display(),
+                            note = note.unwrap_or(""),
+                            "Saved touchpadphysics trace dump"
+                        );
+                        Ok(path)
+                    }
+                    Err(err) => Err(err),
+                }
+            });
+            Ok(PostAction::Continue)
+        }) {
+            Ok(token) => {
+                self.backend.kms().touchpad_physics.trace = TraceState::Active {
+                    recorder,
+                    dumper,
+                    _socket_token: token,
+                };
+            }
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "Failed to register touchpad trace trigger socket; disabling trace recorder"
+                );
+            }
+        }
+    }
+
     /// Claim a libinput touchpad device for `libtouchpadphysics` when enabled.
     /// Non-touchpad devices are inspected for external-mouse tracking and left to libinput.
     /// Returns true if claimed (caller must not register the muted libinput handle on the seat).
@@ -961,9 +1108,30 @@ impl State {
                     AssistProbeStatus::Unsupported | AssistProbeStatus::Disabled => {}
                 }
 
-                let live_flags = self.backend.kms().touchpad_physics.last_physics_flags;
+                // Resolve PendingBind -> Active (or Disabled on bind failure) before enabling
+                // capture rings and trace-level engine logging.
+                self.activate_tpp_trace_socket();
+                let (trace_enabled, log_level, log_mask, live_flags) = {
+                    let mgr = &self.backend.kms().touchpad_physics;
+                    let te = mgr.trace.is_active();
+                    let (lvl, mask) = mgr.log_filter.effective_c_filter(te);
+                    (te, lvl, mask, mgr.last_physics_flags)
+                };
                 if !disabled {
                     let _ = runtime.set_physics_flags(live_flags);
+                }
+                runtime.set_log_filter(log_level, log_mask);
+                if trace_enabled {
+                    let _ = runtime.set_evdev_capture(true);
+                    let _ = runtime.set_telemetry_capture(true);
+                    if runtime.assist_driver_name().is_some()
+                        && !runtime.set_assist_raw_capture(true)
+                    {
+                        warn!(
+                            name = %device.name(),
+                            "Failed to enable raw heatmap capture for touchpad trace"
+                        );
+                    }
                 }
 
                 let tpp_device = TppDevice {
@@ -1014,6 +1182,7 @@ impl State {
                 devnode,
                 device: tpp_device.clone(),
                 last_config: tpp_cfg,
+                last_heatmap_geom: None,
                 last_refresh_period_ns: refresh_period_ns,
                 runtime,
                 reactor_token: Some(token),
@@ -1042,7 +1211,22 @@ impl State {
         }
         let now_ns = monotonic_now_ns();
         let (batch, _session_fd) = state.runtime.suspend();
-        self.sync_tracked_focus_idle();
+        {
+            let mgr = &mut self.backend.kms().touchpad_physics;
+            if let Some(trace) = mgr.trace.recorder_mut() {
+                trace.record_tpp_events(now_ns, &sysname, &batch);
+            }
+            flush_device_logs(
+                &sysname,
+                &mut state,
+                &mgr.log_filter,
+                mgr.trace.recorder_mut(),
+                now_ns,
+            );
+            if !mgr.any_needs_tick() {
+                mgr.tracked_pointer_focus.clear();
+            }
+        }
         let dispatched = self.dispatch_tpp_events(
             &state.device,
             state.last_config.natural_scroll,
@@ -1093,14 +1277,22 @@ impl State {
     }
 
     pub(crate) fn pause_touchpad_physics(&mut self) {
+        let now_ns = monotonic_now_ns();
         let tokens = {
             let mgr = &mut self.backend.kms().touchpad_physics;
             let mut tokens = Vec::new();
-            for dev in mgr.devices.values_mut() {
+            for (sysname, dev) in mgr.devices.iter_mut() {
                 if let Some(token) = dev.reactor_token.take() {
                     tokens.push(token);
                 }
                 let (_batch, _session_fd) = dev.runtime.suspend();
+                flush_device_logs(
+                    sysname,
+                    dev,
+                    &mgr.log_filter,
+                    mgr.trace.recorder_mut(),
+                    now_ns,
+                );
             }
             mgr.last_send_frames_seq = None;
             mgr.tracked_pointer_focus.clear();
@@ -1137,6 +1329,7 @@ impl State {
                 }
             };
             let dup_fd = {
+                let now_ns = monotonic_now_ns();
                 let mgr = &mut self.backend.kms().touchpad_physics;
                 let Some(dev) = mgr.devices.get_mut(&sysname) else {
                     continue;
@@ -1149,6 +1342,13 @@ impl State {
                     );
                     continue;
                 }
+                flush_device_logs(
+                    &sysname,
+                    dev,
+                    &mgr.log_filter,
+                    mgr.trace.recorder_mut(),
+                    now_ns,
+                );
                 dev.runtime.as_fd().try_clone_to_owned().ok()
             };
             let token = dup_fd.and_then(|fd| self.register_tpp_device_source(sysname.clone(), fd));
@@ -1188,6 +1388,9 @@ impl State {
                 if let Some(dev) = mgr.devices.get_mut(&sysname) {
                     if let Some(batch) = dev.runtime.set_config(cfg) {
                         dev.last_config = cfg;
+                        if let Some(trace) = mgr.trace.recorder_mut() {
+                            trace.record_tpp_events(now_ns, &sysname, &batch);
+                        }
                         if !batch.is_empty() {
                             dispatches.push((
                                 dev.device.clone(),
@@ -1207,6 +1410,9 @@ impl State {
                         if want_enabled {
                             let _ = dev.runtime.set_physics_flags(live_flags);
                         }
+                        if let Some(trace) = mgr.trace.recorder_mut() {
+                            trace.record_tpp_events(now_ns, &sysname, &reset_batch);
+                        }
                         if !reset_batch.is_empty() {
                             dispatches.push((
                                 dev.device.clone(),
@@ -1215,6 +1421,13 @@ impl State {
                             ));
                         }
                     }
+                    flush_device_logs(
+                        &sysname,
+                        dev,
+                        &mgr.log_filter,
+                        mgr.trace.recorder_mut(),
+                        now_ns,
+                    );
                 }
             }
             if !mgr.any_needs_tick() {
@@ -1246,6 +1459,30 @@ impl State {
                 loop {
                     let (res, batch) = dev.runtime.dispatch();
                     let event_ns = res.event_time_ns;
+
+                    if let Some(trace) = mgr.trace.recorder_mut() {
+                        let stats =
+                            trace.record_linux_dispatch(sysname, &mut dev.runtime, &res, &batch);
+                        if stats.dropped_assist_raw > 0 {
+                            warn!(
+                                target: "libtouchpadphysics::assist",
+                                device = sysname,
+                                dropped = stats.dropped_assist_raw,
+                                "Dropped raw heatmap frames due to ring overflow"
+                            );
+                        }
+                        if let Some(geom) = stats.last_heatmap_geom {
+                            dev.last_heatmap_geom = Some(geom);
+                        }
+                    }
+
+                    flush_device_logs(
+                        sysname,
+                        dev,
+                        &mgr.log_filter,
+                        mgr.trace.recorder_mut(),
+                        event_ns,
+                    );
 
                     wake_vsync |= res.wake_vsync;
                     saw_fallback |= res.from_fallback;
@@ -1342,7 +1579,10 @@ impl State {
 
         {
             let mgr = &mut self.backend.kms().touchpad_physics;
-            for dev in mgr.devices.values_mut() {
+            if let Some(trace) = mgr.trace.recorder_mut() {
+                trace.record_vsync_tick(present_ns, now_ns);
+            }
+            for (sysname, dev) in mgr.devices.iter_mut() {
                 if dev.last_refresh_period_ns != refresh_period_ns
                     && dev.runtime.set_refresh_period(refresh_period_ns)
                 {
@@ -1352,12 +1592,22 @@ impl State {
                     continue;
                 }
                 let batch = dev.runtime.tick_vsync(present_ns, now_ns);
+                if let Some(trace) = mgr.trace.recorder_mut() {
+                    trace.record_tpp_events(now_ns, sysname, &batch);
+                }
                 if batch.need_vsync_tick {
                     keep_rendering = true;
                 }
                 if !batch.is_empty() {
                     dispatches.push((dev.device.clone(), dev.last_config.natural_scroll, batch));
                 }
+                flush_device_logs(
+                    sysname,
+                    dev,
+                    &mgr.log_filter,
+                    mgr.trace.recorder_mut(),
+                    now_ns,
+                );
             }
             if !mgr.any_needs_tick() {
                 mgr.tracked_pointer_focus.clear();
@@ -1384,6 +1634,9 @@ impl State {
 
         let now_ns = monotonic_now_ns();
         let mgr = &mut self.backend.kms().touchpad_physics;
+        if let Some(trace) = mgr.trace.recorder_mut() {
+            trace.record_typing(now_ns);
+        }
         for dev in mgr.devices.values_mut() {
             if !dev.runtime.is_enabled() {
                 continue;
@@ -1397,6 +1650,7 @@ impl State {
     /// locks (such as `SeatHandler::focus_changed`) never re-enter `process_input_event`.
     fn run_touchpad_physics_deferred(
         &mut self,
+        record_trigger: impl FnOnce(&mut TraceRecorder, u64),
         mut f: impl FnMut(&mut LinuxDevice<SessionFd>) -> EventBatch,
     ) {
         if !matches!(self.backend, BackendData::Kms(_)) {
@@ -1410,14 +1664,27 @@ impl State {
         let mut dispatches: Vec<(TppDevice, bool, EventBatch)> = Vec::new();
         {
             let mgr = &mut self.backend.kms().touchpad_physics;
-            for dev in mgr.devices.values_mut() {
+            if let Some(trace) = mgr.trace.recorder_mut() {
+                record_trigger(trace, now_ns);
+            }
+            for (sysname, dev) in mgr.devices.iter_mut() {
                 if !dev.runtime.is_enabled() {
                     continue;
                 }
                 let batch = f(&mut dev.runtime);
+                if let Some(trace) = mgr.trace.recorder_mut() {
+                    trace.record_tpp_events(now_ns, sysname, &batch);
+                }
                 if !batch.is_empty() {
                     dispatches.push((dev.device.clone(), dev.last_config.natural_scroll, batch));
                 }
+                flush_device_logs(
+                    sysname,
+                    dev,
+                    &mgr.log_filter,
+                    mgr.trace.recorder_mut(),
+                    now_ns,
+                );
             }
             if !mgr.any_needs_tick() {
                 mgr.tracked_pointer_focus.clear();
@@ -1447,11 +1714,17 @@ impl State {
             return;
         }
         mgr.last_physics_flags = flags;
-        self.run_touchpad_physics_deferred(|runtime| runtime.set_physics_flags(flags));
+        self.run_touchpad_physics_deferred(
+            |trace, now_ns| trace.record_physics_flags(now_ns, flags.bits()),
+            |runtime| runtime.set_physics_flags(flags),
+        );
     }
 
     pub(crate) fn notify_touchpad_physics_focus_changed(&mut self) {
-        self.run_touchpad_physics_deferred(|runtime| runtime.notify_focus_changed());
+        self.run_touchpad_physics_deferred(
+            |trace, now_ns| trace.record_focus_changed(now_ns),
+            |runtime| runtime.notify_focus_changed(),
+        );
     }
 
     fn dispatch_tpp_events(

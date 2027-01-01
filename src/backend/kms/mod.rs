@@ -66,6 +66,7 @@ mod drm_helpers;
 pub mod render;
 mod surface;
 mod touchpad_physics;
+mod touchpad_trace;
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
